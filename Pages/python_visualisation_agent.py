@@ -2,15 +2,83 @@ import streamlit as st
 import pandas as pd
 import os
 import json
-from langchain_core.messages import HumanMessage, AIMessage
+from dotenv import load_dotenv
+from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
 from Pages.backend import PythonChatbot, InputData
+from Pages.graph.nodes import GEMINI_MODEL
 import pickle
+
+
+def format_message_content(content) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("text"):
+                parts.append(block["text"])
+            elif hasattr(block, "text"):
+                parts.append(block.text)
+        return "\n\n".join(part.strip() for part in parts if part and str(part).strip())
+    return str(content).strip()
+
+
+def should_display_message(msg) -> bool:
+    if isinstance(msg, ToolMessage):
+        return False
+    text = format_message_content(getattr(msg, "content", ""))
+    if isinstance(msg, HumanMessage):
+        return bool(text) and not text.startswith("The following data is available")
+    if isinstance(msg, AIMessage):
+        return bool(text)
+    return False
+
+load_dotenv()
 
 # Create uploads directory if it doesn't exist
 if not os.path.exists("uploads"):
     os.makedirs("uploads")
 
 st.title("Data Analysis Dashboard")
+
+st.sidebar.header("Settings")
+if os.environ.get("GOOGLE_API_KEY"):
+    st.sidebar.caption("Gemini API key loaded from `.env`.")
+else:
+    st.sidebar.caption("No API key found. Paste one below or add GOOGLE_API_KEY to `.env`.")
+st.sidebar.caption(f"Model: `{GEMINI_MODEL}`")
+api_key = st.sidebar.text_input(
+    "Google Gemini API key (optional override)",
+    type="password",
+    value=st.session_state.get("google_api_key", ""),
+    help="Leave blank to use GOOGLE_API_KEY from .env",
+    placeholder="Override key (optional)",
+)
+if api_key:
+    os.environ["GOOGLE_API_KEY"] = api_key.strip()
+    st.session_state["google_api_key"] = api_key.strip()
+
+EXAMPLE_QUESTIONS = """
+After you **upload and select CSVs** in Data Management, try questions like:
+
+- What columns are in the data, and how many rows are there?
+- Summarize missing values and data types.
+- Show the first 10 rows and describe each column.
+- Plot a histogram of the main numeric column.
+- What are the most common values in each categorical column?
+
+If you uploaded the Kaggle fraud / transactions files:
+
+- How many transactions are there, and what is the total amount?
+- Plot transaction amounts over time.
+- Which merchant categories have the highest spend?
+- Join transactions with users and summarize spend by customer segment.
+- Compare card types and credit limits in `cards_data`.
+"""
 
 # Load data dictionary
 with open('data_dictionary.json', 'r') as f:
@@ -114,6 +182,12 @@ with tab1:
 
 with tab2:
     def on_submit_user_query():
+        st.session_state.pop("chat_error", None)
+        if not os.environ.get("GOOGLE_API_KEY"):
+            st.session_state["chat_error"] = (
+                "Add a valid Google Gemini API key in the sidebar, then try again."
+            )
+            return
         user_query = st.session_state['user_input']
         input_data_list = [
             InputData(
@@ -123,7 +197,30 @@ with tab2:
             ) 
             for file in selected_files
         ]
-        st.session_state.visualisation_chatbot.user_sent_message(user_query, input_data=input_data_list)
+        try:
+            st.session_state.visualisation_chatbot.user_sent_message(user_query, input_data=input_data_list)
+        except Exception as e:
+            err = str(e)
+            if "API_KEY_INVALID" in err or "API key not valid" in err:
+                st.session_state["chat_error"] = (
+                    "The Gemini API key is not valid. Create a new key at "
+                    "https://aistudio.google.com/apikey, paste it in the sidebar, "
+                    "then send the question again."
+                )
+            elif "RESOURCE_EXHAUSTED" in err or "429" in err:
+                st.session_state["chat_error"] = (
+                    "Gemini free-tier quota was exceeded (this model allows only a few "
+                    "requests per minute). Wait about a minute, then send one question. "
+                    "Enable billing in Google AI Studio if you need higher limits."
+                )
+            else:
+                st.session_state["chat_error"] = err.split("Traceback:")[0].strip()
+
+    if st.session_state.get("chat_error"):
+        st.error(st.session_state["chat_error"])
+
+    with st.expander("Example questions you can ask", expanded=False):
+        st.markdown(EXAMPLE_QUESTIONS)
 
     if 'selected_files' in st.session_state and st.session_state['selected_files']:
         if 'visualisation_chatbot' not in st.session_state:
@@ -132,14 +229,17 @@ with tab2:
         with chat_container:
             # Display chat history with associated images
             for msg_index, msg in enumerate(st.session_state.visualisation_chatbot.chat_history):
+                if not should_display_message(msg):
+                    continue
+                text = format_message_content(msg.content)
                 msg_col, img_col = st.columns([2, 1])
                 
                 with msg_col:
                     if isinstance(msg, HumanMessage):
-                        st.chat_message("You").markdown(msg.content)
+                        st.chat_message("user").markdown(text)
                     elif isinstance(msg, AIMessage):
-                        with st.chat_message("AI"):
-                            st.markdown(msg.content)
+                        with st.chat_message("assistant"):
+                            st.markdown(text)
 
                     if isinstance(msg, AIMessage) and msg_index in st.session_state.visualisation_chatbot.output_image_paths:
                         image_paths = st.session_state.visualisation_chatbot.output_image_paths[msg_index]

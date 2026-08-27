@@ -1,6 +1,8 @@
 import os
+from dotenv import load_dotenv
+
+load_dotenv()
 os.environ["STREAMLIT_SERVER_MAX_UPLOAD_SIZE"] = "2000"
-os.environ["GOOGLE_API_KEY"] = "AIzaSyCQvJ-2g4V_zrlj-m2HULd96_p0qoWddrQ"
 import streamlit as st
 
 # Set Streamlit to wide mode

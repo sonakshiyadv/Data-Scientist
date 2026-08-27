@@ -5,22 +5,16 @@ from .state import AgentState
 import json
 from typing import Literal
 from .tools import complete_python_task
-from langgraph.prebuilt import ToolInvocation, ToolExecutor
 import os
+import re
+import time
+from dotenv import load_dotenv
 
+load_dotenv()
 
-llm = ChatGoogleGenerativeAI(
-    model="gemini-2.0-flash-exp",
-    temperature=0,
-    max_tokens=None,
-    timeout=None,
-    max_retries=2
-)
 
 tools = [complete_python_task]
-
-model = llm.bind_tools(tools)
-tool_executor = ToolExecutor(tools)
+tools_by_name = {t.name: t for t in tools}
 
 with open(os.path.join(os.path.dirname(__file__), "../prompts/main_prompt.md"), "r") as file:
     prompt = file.read()
@@ -29,7 +23,64 @@ chat_template = ChatPromptTemplate.from_messages([
     ("system", prompt),
     ("placeholder", "{messages}"),
 ])
-model = chat_template | model
+
+
+# Free-tier gemini-3.6-flash is 5 RPM; prefer higher-quota flash-lite models first.
+GEMINI_MODELS = [
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+]
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", GEMINI_MODELS[0])
+
+
+def get_model(model_name: str):
+    llm = ChatGoogleGenerativeAI(
+        model=model_name,
+        google_api_key=os.environ.get("GOOGLE_API_KEY"),
+        temperature=0,
+        max_tokens=None,
+        timeout=None,
+        max_retries=0,
+    )
+    return chat_template | llm.bind_tools(tools)
+
+
+def _quota_wait_seconds(err: Exception) -> float | None:
+    text = str(err)
+    if "RESOURCE_EXHAUSTED" not in text and "429" not in text:
+        return None
+    match = re.search(r"Please retry in ([0-9.]+)s", text)
+    if match:
+        return min(float(match.group(1)) + 1.0, 90.0)
+    match = re.search(r"retryDelay['\"]?:\s*['\"]?(\d+)s", text)
+    if match:
+        return min(float(match.group(1)) + 1.0, 90.0)
+    return 35.0
+
+
+def invoke_model(state: AgentState):
+    preferred = os.environ.get("GEMINI_MODEL", GEMINI_MODEL)
+    models = [preferred] + [m for m in GEMINI_MODELS if m != preferred]
+    last_error = None
+    for model_name in models:
+        for _ in range(4):
+            try:
+                result = get_model(model_name).invoke(state)
+                globals()["GEMINI_MODEL"] = model_name
+                return result
+            except Exception as err:
+                last_error = err
+                wait = _quota_wait_seconds(err)
+                if wait is not None:
+                    time.sleep(wait)
+                    continue
+                err_text = str(err)
+                if "NOT_FOUND" in err_text or "no longer available" in err_text:
+                    break
+                raise
+    raise last_error
 
 def create_data_summary(state: AgentState) -> str:
     summary = ""
@@ -68,22 +119,21 @@ def call_model(state: AgentState):
     current_data_message = HumanMessage(content=current_data_template.format(data_summary=create_data_summary(state)))
     state["messages"] = [current_data_message] + state["messages"]
 
-    llm_outputs = model.invoke(state)
+    llm_outputs = invoke_model(state)
 
     return {"messages": [llm_outputs], "intermediate_outputs": [current_data_message.content]}
 
 def call_tools(state: AgentState):
     last_message = state["messages"][-1]
-    tool_invocations = []
+    responses = []
     if isinstance(last_message, AIMessage) and hasattr(last_message, 'tool_calls'):
-        tool_invocations = [
-            ToolInvocation(
-                tool=tool_call["name"],
-                tool_input={**tool_call["args"], "graph_state": state}
-            ) for tool_call in last_message.tool_calls
-        ]
+        for tool_call in last_message.tool_calls:
+            tool = tools_by_name[tool_call["name"]]
+            try:
+                responses.append(tool.invoke({**tool_call["args"], "graph_state": state}))
+            except Exception as e:
+                responses.append(e)
 
-    responses = tool_executor.batch(tool_invocations, return_exceptions=True)
     tool_messages = []
     state_updates = {}
 
